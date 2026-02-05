@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <Firebase_ESP_Client.h>
+#include <Preferences.h>
 #include "time.h"
 #include "moisture_types.h"
 
@@ -39,59 +40,255 @@ const int RELAY_OFF = RELAY_ACTIVE_LOW ? HIGH : LOW;
 // Upload interval
 const unsigned long UPLOAD_INTERVAL_MS = 1000;
 
+// ============== WiFi Configuration ==============
+// Static IP (optional - set USE_STATIC_IP to true for fastest connection)
+#define USE_STATIC_IP false
+IPAddress staticIP(192, 168, 1, 100);   // Change to your network
+IPAddress gateway(192, 168, 1, 1);      // Your router IP
+IPAddress subnet(255, 255, 255, 0);
+IPAddress dns1(8, 8, 8, 8);             // Google DNS
+IPAddress dns2(8, 8, 4, 4);
+
+// WiFi timing constants
+const unsigned long STATUS_PRINT_INTERVAL_MS = 5000;  // Print status every 5 seconds
+// WiFi is NEVER turned off once started - keeps trying until connected
+
+// ============== Preferences for WiFi caching ==============
+Preferences preferences;
+String cachedSSID = "";
+uint8_t cachedBSSID[6] = {0};
+int32_t cachedChannel = 0;
+bool hasCachedCredentials = false;
+
 FirebaseData fbdo;
 FirebaseAuth auth;
 FirebaseConfig config;
 
 unsigned long lastUploadMs = 0;
 
-void WiFiEvent(WiFiEvent_t event) {
-  Serial.printf("WiFi event: %d\n", event);
+// ============== WiFi Helper Functions ==============
+
+void printWiFiStatus(wl_status_t status) {
+  switch(status) {
+    case WL_IDLE_STATUS:     Serial.print("IDLE"); break;
+    case WL_NO_SSID_AVAIL:   Serial.print("NO_SSID"); break;
+    case WL_SCAN_COMPLETED:  Serial.print("SCAN_DONE"); break;
+    case WL_CONNECTED:       Serial.print("CONNECTED"); break;
+    case WL_CONNECT_FAILED:  Serial.print("FAILED"); break;
+    case WL_CONNECTION_LOST: Serial.print("LOST"); break;
+    case WL_DISCONNECTED:    Serial.print("DISCONNECTED"); break;
+    default:                 Serial.print(status); break;
+  }
 }
 
-bool tryConnectWiFiOnce() {
-  WiFi.onEvent(WiFiEvent);
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-
-  Serial.println("Starting WiFi (auto)...");
-  WiFi.begin();
-
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
-    Serial.printf("status=%d\n", WiFi.status());
-    delay(1000);
+void printBSSID(const uint8_t* bssid) {
+  for (int i = 0; i < 6; i++) {
+    if (i > 0) Serial.print(":");
+    if (bssid[i] < 16) Serial.print("0");
+    Serial.print(bssid[i], HEX);
   }
+}
 
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Auto-connect failed, trying new WiFi...");
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-    start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
-      Serial.printf("status=%d\n", WiFi.status());
-      delay(1000);
-    }
-  }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("Connected, IP: ");
-    Serial.println(WiFi.localIP());
-    return true;
+void loadWiFiCredentials() {
+  Serial.println("[WiFi] Loading cached credentials...");
+  preferences.begin("wifi", true);  // Read-only mode
+  
+  cachedSSID = preferences.getString("ssid", "");
+  cachedChannel = preferences.getInt("channel", 0);
+  
+  size_t bssidLen = preferences.getBytes("bssid", cachedBSSID, 6);
+  
+  preferences.end();
+  
+  // Validate cached data
+  hasCachedCredentials = (cachedSSID.length() > 0 && cachedChannel > 0 && bssidLen == 6);
+  
+  if (hasCachedCredentials) {
+    Serial.print("[WiFi] Found cached network: ");
+    Serial.println(cachedSSID);
+    Serial.print("[WiFi] Cached BSSID: ");
+    printBSSID(cachedBSSID);
+    Serial.print(", Channel: ");
+    Serial.println(cachedChannel);
   } else {
-    Serial.println("WiFi FAILED");
-    return false;
+    Serial.println("[WiFi] No cached credentials found");
   }
 }
+
+void saveWiFiCredentials() {
+  Serial.println("[WiFi] Saving credentials for fast reconnect...");
+  
+  preferences.begin("wifi", false);  // Read-write mode
+  
+  preferences.putString("ssid", WiFi.SSID());
+  preferences.putInt("channel", WiFi.channel());
+  
+  uint8_t* bssid = WiFi.BSSID();
+  preferences.putBytes("bssid", bssid, 6);
+  
+  preferences.end();
+  
+  Serial.print("[WiFi] Saved SSID: ");
+  Serial.println(WiFi.SSID());
+  Serial.print("[WiFi] Saved BSSID: ");
+  printBSSID(bssid);
+  Serial.print(", Channel: ");
+  Serial.println(WiFi.channel());
+}
+
+void clearWiFiCredentials() {
+  Serial.println("[WiFi] Clearing cached credentials...");
+  preferences.begin("wifi", false);
+  preferences.clear();
+  preferences.end();
+  hasCachedCredentials = false;
+}
+
+void printConnectionSuccess(unsigned long startTime) {
+  unsigned long elapsed = millis() - startTime;
+  Serial.println();
+  Serial.println("========================================");
+  Serial.print("[WiFi] SUCCESS! Connected in ");
+  Serial.print(elapsed);
+  Serial.println("ms");
+  Serial.print("[WiFi] IP: ");
+  Serial.println(WiFi.localIP());
+  Serial.print("[WiFi] RSSI: ");
+  Serial.print(WiFi.RSSI());
+  Serial.println(" dBm");
+  Serial.print("[WiFi] BSSID: ");
+  printBSSID(WiFi.BSSID());
+  Serial.print(", Channel: ");
+  Serial.println(WiFi.channel());
+  Serial.println("========================================");
+}
+
+// Connection start time - used to track how long connection takes
+unsigned long wifiConnectionStartTime = 0;
+
+void printElapsedTime(unsigned long startTime) {
+  unsigned long elapsed = millis() - startTime;
+  unsigned long seconds = elapsed / 1000;
+  unsigned long minutes = seconds / 60;
+  seconds = seconds % 60;
+  
+  Serial.print("[WiFi] Elapsed: ");
+  if (minutes > 0) {
+    Serial.print(minutes);
+    Serial.print("m ");
+  }
+  Serial.print(seconds);
+  Serial.print("s | Status: ");
+  printWiFiStatus(WiFi.status());
+  Serial.print(" | RSSI: ");
+  Serial.print(WiFi.RSSI());
+  Serial.println(" dBm");
+}
+
+// ============== Main WiFi Connection Logic ==============
+
+void startWiFiConnection() {
+  Serial.println();
+  Serial.println("========================================");
+  Serial.println("[WiFi] STARTING WiFi Connection");
+  Serial.println("[WiFi] WiFi will NEVER be turned off");
+  Serial.println("[WiFi] Will keep trying until connected");
+  Serial.println("========================================");
+  
+  // Record when we started trying to connect
+  wifiConnectionStartTime = millis();
+  
+  // Configure WiFi mode ONCE - never disconnect after this
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(true);    // Save credentials to flash
+  WiFi.setAutoReconnect(true);  // Auto-reconnect if connection lost
+  WiFi.setSleep(false);     // Disable power saving for stable connection
+  
+  // Configure static IP if enabled
+  if (USE_STATIC_IP) {
+    Serial.println("[WiFi] Using static IP configuration");
+    WiFi.config(staticIP, gateway, subnet, dns1, dns2);
+  }
+  
+  // Decide which network to connect to
+  if (hasCachedCredentials) {
+    // Use cached credentials for fast connect
+    Serial.println("[WiFi] Using CACHED credentials for fast connect");
+    Serial.print("[WiFi] SSID: ");
+    Serial.println(cachedSSID);
+    Serial.print("[WiFi] BSSID: ");
+    printBSSID(cachedBSSID);
+    Serial.print(", Channel: ");
+    Serial.println(cachedChannel);
+    
+    // Connect using cached BSSID and channel (fastest method)
+    WiFi.begin(cachedSSID.c_str(), WIFI_PASSWORD, cachedChannel, cachedBSSID, true);
+  } else {
+    // Normal connection with hardcoded credentials
+    Serial.println("[WiFi] Using FALLBACK credentials");
+    Serial.print("[WiFi] SSID: ");
+    Serial.println(WIFI_SSID);
+    
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  }
+  
+  Serial.println();
+  Serial.println("[WiFi] Connection initiated - now waiting forever until connected...");
+  Serial.println("[WiFi] Recording elapsed time below:");
+  Serial.println();
+}
+
+
 
 void waitForWiFi() {
+  // Start WiFi connection (WiFi will NEVER be turned off after this)
+  startWiFiConnection();
+  
+  unsigned long lastStatusPrint = 0;
+  unsigned long lastBeginCall = millis();
+  const unsigned long RETRY_BEGIN_INTERVAL_MS = 30000;  // Re-issue begin() every 30 seconds if stuck
+  
+  // Keep waiting forever until connected - NEVER disconnect, but re-issue begin() if stuck
   while (WiFi.status() != WL_CONNECTED) {
-    if (tryConnectWiFiOnce()) {
-      return;
+    delay(500);  // Small delay to prevent busy-waiting
+    
+    wl_status_t status = WiFi.status();
+    
+    // If WiFi status is FAILED or IDLE, the WiFi stack has given up
+    // We need to re-issue WiFi.begin() to keep it actively trying
+    // This does NOT disconnect - it just re-initiates the connection attempt
+    if (status == WL_CONNECT_FAILED || status == WL_IDLE_STATUS || status == WL_NO_SSID_AVAIL) {
+      // Check if enough time has passed since last begin() call
+      if (millis() - lastBeginCall >= RETRY_BEGIN_INTERVAL_MS) {
+        Serial.println();
+        Serial.println("[WiFi] Status stuck at FAILED/IDLE - re-issuing WiFi.begin() to keep trying...");
+        Serial.println("[WiFi] (WiFi is NOT being turned off, just re-initiating connection)");
+        
+        // Re-issue WiFi.begin() with same credentials to restart connection attempt
+        if (hasCachedCredentials) {
+          WiFi.begin(cachedSSID.c_str(), WIFI_PASSWORD, cachedChannel, cachedBSSID, true);
+        } else {
+          WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+        }
+        
+        lastBeginCall = millis();
+        Serial.println("[WiFi] WiFi.begin() re-issued - continuing to wait...");
+        Serial.println();
+      }
     }
-    Serial.println("WiFi not connected, retrying in 5s...");
-    delay(5000);
+    
+    // Print status every STATUS_PRINT_INTERVAL_MS
+    if (millis() - lastStatusPrint >= STATUS_PRINT_INTERVAL_MS) {
+      lastStatusPrint = millis();
+      printElapsedTime(wifiConnectionStartTime);
+    }
   }
+  
+  // CONNECTION SUCCESSFUL!
+  printConnectionSuccess(wifiConnectionStartTime);
+  
+  // Save credentials for next fast connect (auto-connect feature)
+  saveWiFiCredentials();
 }
 
 void initTime() {
@@ -157,17 +354,42 @@ void setup() {
   Serial.begin(115200);
   delay(1500);
 
+  // Startup banner
+  Serial.println();
+  Serial.println("========================================");
+  Serial.println("   Moisture Monitor - ESP32");
+  Serial.println("   Firebase Realtime Edition");
+  Serial.println("========================================");
+  Serial.print("[Boot] Starting at millis: ");
+  Serial.println(millis());
+
+  // Load cached WiFi credentials from NVS (for fast reconnect)
+  loadWiFiCredentials();
+
   // Block until WiFi is connected; do not run other logic before this.
   waitForWiFi();
 
   initHardware();
   initTime();
   initFirebase();
+  
+  Serial.println();
+  Serial.println("[Setup] Initialization complete!");
+  Serial.println("========================================");
 }
 
 void loop() {
+  // WiFi has auto-reconnect enabled, just wait if disconnected
+  // Never restart or disconnect WiFi - it handles reconnection automatically
   if (WiFi.status() != WL_CONNECTED) {
-    waitForWiFi();
+    Serial.println("[WiFi] Connection lost - waiting for auto-reconnect...");
+    while (WiFi.status() != WL_CONNECTED) {
+      delay(1000);
+      Serial.print("[WiFi] Waiting for reconnect... Status: ");
+      printWiFiStatus(WiFi.status());
+      Serial.println();
+    }
+    Serial.println("[WiFi] Reconnected!");
     return;
   }
 
